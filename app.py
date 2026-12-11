@@ -23,7 +23,9 @@ import concurrent.futures
 import hashlib
 import io
 import os
+import random
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeVar
 from urllib.parse import parse_qs, urlparse
@@ -50,6 +52,15 @@ load_dotenv()
 APP_TITLE = "Grounded Studio"
 APP_SUBTITLE = "Source-Grounded AI Research Assistant (NotebookLM Prototype)"
 DEFAULT_MODEL = "gemini-3.8-flash"
+FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+)
+AVAILABLE_MODELS: tuple[str, ...] = (DEFAULT_MODEL, *FALLBACK_MODELS)
+RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+MAX_RETRIES_PER_MODEL = 3
+RETRY_BASE_DELAY_SECONDS = 1.5
 REFUSAL_MESSAGE = "The provided sources do not contain sufficient information for this."
 
 SUPPORTED_EXTENSIONS: tuple[str, ...] = ("pdf", "txt", "md", "docx")
@@ -790,16 +801,46 @@ def get_genai_client(api_key: str) -> genai.Client:
 
 
 class GroundedNotebookAgent:
-    """Strictly source-grounded AI agent backed by `gemini-3.8-flash`."""
+    """Strictly source-grounded AI agent backed by `gemini-3.8-flash` with retry/failover."""
 
-    def __init__(self, api_key: str, model: str = DEFAULT_MODEL) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str = DEFAULT_MODEL,
+        enable_fallback: bool = True,
+        max_retries: int = MAX_RETRIES_PER_MODEL,
+        retry_base_delay: float = RETRY_BASE_DELAY_SECONDS,
+    ) -> None:
         if not api_key or not api_key.strip():
             raise GeminiAgentError(
                 "Missing GEMINI_API_KEY. Set it in your environment/.env file or "
                 "enter an override in the sidebar."
             )
         self.model = model
+        self.enable_fallback = enable_fallback
+        self.max_retries = max(1, max_retries)
+        self.retry_base_delay = max(0.0, retry_base_delay)
         self.client = get_genai_client(api_key.strip())
+        self.last_model_used: str = model
+        self.fallback_notice: str | None = None
+
+    def _candidate_models(self) -> list[str]:
+        """Return ordered model list starting with the preferred/healthy model."""
+        ordered: list[str] = [self.last_model_used]
+        if self.model not in ordered:
+            ordered.append(self.model)
+        if self.enable_fallback:
+            for fb in FALLBACK_MODELS:
+                if fb not in ordered:
+                    ordered.append(fb)
+        return ordered
+
+    def _sleep_backoff(self, attempt: int) -> None:
+        """Sleep with exponential backoff plus jitter between transient retries."""
+        if self.retry_base_delay <= 0:
+            return
+        delay = self.retry_base_delay * (2 ** (attempt - 1)) + random.uniform(0.0, 0.5)
+        time.sleep(delay)
 
     def _generate_structured(
         self,
@@ -808,7 +849,7 @@ class GroundedNotebookAgent:
         temperature: float = 0.1,
         is_youtube_request: bool = False,
     ) -> SchemaT:
-        """Execute a structured Gemini call and return a validated Pydantic model."""
+        """Execute a structured Gemini call with automatic retries and 503 failover."""
         config = genai_types.GenerateContentConfig(
             system_instruction=SYSTEM_GROUNDING_INSTRUCTION,
             response_mime_type="application/json",
@@ -816,45 +857,98 @@ class GroundedNotebookAgent:
             temperature=temperature,
         )
 
-        try:
-            response = self.client.models.generate_content(
-                model=self.model,
-                contents=contents,
-                config=config,
-            )
-        except genai_errors.APIError as exc:
-            status_code = getattr(exc, "code", None)
-            if is_youtube_request and status_code in (400, 403, 404):
+        candidates = self._candidate_models()
+        response: Any = None
+        last_status_code: int | None = None
+        last_error: Exception | None = None
+        tried_models: list[str] = []
+
+        for model_name in candidates:
+            tried_models.append(model_name)
+            model_succeeded = False
+
+            for attempt in range(1, self.max_retries + 1):
+                try:
+                    response = self.client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=config,
+                    )
+                    model_succeeded = True
+                    break
+                except genai_errors.APIError as exc:
+                    status_code = getattr(exc, "code", None)
+                    last_status_code = status_code
+                    last_error = exc
+
+                    if is_youtube_request and status_code in (400, 403, 404):
+                        raise GeminiAgentError(
+                            f"Could not access or process the YouTube video (HTTP {status_code}). "
+                            "Verify the URL is a valid, public YouTube video (private, unlisted, "
+                            "age-restricted, or region-locked videos cannot be accessed)."
+                        ) from exc
+
+                    if status_code in (401, 403):
+                        raise GeminiAgentError(
+                            "Authentication failed (invalid or unauthorized GEMINI_API_KEY). "
+                            "Please check your API key and try again."
+                        ) from exc
+
+                    if status_code in RETRYABLE_STATUS_CODES:
+                        if attempt < self.max_retries:
+                            self._sleep_backoff(attempt)
+                            continue
+                        # Exhausted retries on this model; try next fallback model if enabled.
+                        break
+
+                    if status_code == 404 and self.enable_fallback and model_name != candidates[-1]:
+                        # Model unavailable on this account/endpoint; try next fallback.
+                        break
+
+                    raise GeminiAgentError(
+                        f"Gemini API request failed (HTTP {status_code or 'error'}): {exc}"
+                    ) from exc
+                except (ConnectionError, TimeoutError, OSError) as exc:
+                    last_error = exc
+                    if attempt < self.max_retries:
+                        self._sleep_backoff(attempt)
+                        continue
+                    raise GeminiAgentError(
+                        f"Network error while contacting Gemini API after "
+                        f"{self.max_retries} attempts: {exc}"
+                    ) from exc
+                except Exception as exc:
+                    raise GeminiAgentError(
+                        f"Unexpected error communicating with Gemini API: {exc}"
+                    ) from exc
+
+            if model_succeeded:
+                if model_name != self.model:
+                    self.fallback_notice = (
+                        f"Primary model `{self.model}` was temporarily unavailable; "
+                        f"completed automatically with `{model_name}`."
+                    )
+                else:
+                    self.fallback_notice = None
+                self.last_model_used = model_name
+                break
+
+        if response is None:
+            models_str = ", ".join(f"`{m}`" for m in tried_models)
+            if last_status_code == 429:
                 raise GeminiAgentError(
-                    f"Could not access or process the YouTube video (HTTP {status_code}). "
-                    "Verify the URL is a valid, public YouTube video (private, unlisted, "
-                    "age-restricted, or region-locked videos cannot be accessed)."
-                ) from exc
-            if status_code in (401, 403):
+                    f"Gemini API rate limit exceeded (HTTP 429) across {models_str} "
+                    f"after {self.max_retries} retries each. Wait a moment and retry."
+                ) from last_error
+            if last_status_code in (500, 502, 503, 504):
                 raise GeminiAgentError(
-                    "Authentication failed (invalid or unauthorized GEMINI_API_KEY). "
-                    "Please check your API key and try again."
-                ) from exc
-            if status_code == 429:
-                raise GeminiAgentError(
-                    "Gemini API rate limit exceeded (HTTP 429). Wait a moment and retry."
-                ) from exc
-            if status_code in (500, 502, 503, 504):
-                raise GeminiAgentError(
-                    f"Gemini API service is temporarily unavailable (HTTP {status_code}). "
-                    "Please retry shortly."
-                ) from exc
+                    f"Gemini API is experiencing high demand (HTTP {last_status_code}) "
+                    f"across {models_str} after automatic retries. Wait 15-30 seconds "
+                    "and retry, or choose a different model in the sidebar API Configuration."
+                ) from last_error
             raise GeminiAgentError(
-                f"Gemini API request failed (HTTP {status_code or 'error'}): {exc}"
-            ) from exc
-        except (ConnectionError, TimeoutError, OSError) as exc:
-            raise GeminiAgentError(
-                f"Network error while contacting Gemini API: {exc}"
-            ) from exc
-        except Exception as exc:
-            raise GeminiAgentError(
-                f"Unexpected error communicating with Gemini API: {exc}"
-            ) from exc
+                f"Gemini API request failed across {models_str}: {last_error}"
+            ) from last_error
 
         parsed = getattr(response, "parsed", None)
         if isinstance(parsed, schema):
@@ -1294,6 +1388,8 @@ def init_session_state() -> None:
         "sidebar_errors": [],
         "sidebar_notices": [],
         "state_reset_notice": None,
+        "selected_model": DEFAULT_MODEL,
+        "enable_model_fallback": True,
         # Feature 1: Summary + Follow-up Q&A
         "summary_data": None,
         "summary_depth": "Standard",
@@ -1373,9 +1469,9 @@ def render_sidebar() -> tuple[str, str]:
     """
     with st.sidebar:
         st.title("Grounded Studio")
-        st.caption(f"Model: `{DEFAULT_MODEL}` | Closed-World Mode")
+        st.caption(f"Model: `{st.session_state.selected_model}` | Closed-World Mode")
 
-        # --- API Key Configuration ---
+        # --- API Key & Model Configuration ---
         env_key_present = bool(os.getenv("GEMINI_API_KEY", "").strip())
         with st.expander("API Configuration", expanded=not env_key_present):
             api_override = st.text_input(
@@ -1396,6 +1492,21 @@ def render_sidebar() -> tuple[str, str]:
                     "No API key detected. Set `GEMINI_API_KEY` in `.env` or "
                     "paste an override above."
                 )
+
+            st.selectbox(
+                "Gemini Model",
+                options=list(AVAILABLE_MODELS),
+                key="selected_model",
+                help="Primary model used for generation (default: gemini-3.8-flash).",
+            )
+            st.checkbox(
+                "Auto-retry & fallback on HTTP 503 overload",
+                key="enable_model_fallback",
+                help=(
+                    "Automatically retries transient HTTP 503/429 errors with backoff "
+                    "and fails over to another Gemini model if the primary model is overloaded."
+                ),
+            )
 
         st.divider()
         st.subheader("Sources")
@@ -1539,6 +1650,15 @@ def render_sidebar() -> tuple[str, str]:
     return api_key, key_source
 
 
+def _create_agent(api_key: str) -> GroundedNotebookAgent:
+    """Instantiate `GroundedNotebookAgent` using the active sidebar model settings."""
+    return GroundedNotebookAgent(
+        api_key=api_key,
+        model=st.session_state.get("selected_model", DEFAULT_MODEL),
+        enable_fallback=st.session_state.get("enable_model_fallback", True),
+    )
+
+
 def render_summary_tab(
     sources: list[SourceDocument], api_key: str, ready_to_generate: bool
 ) -> None:
@@ -1573,10 +1693,12 @@ def render_summary_tab(
         st.session_state.summary_depth = depth
         with st.spinner("Generating strictly source-grounded summary..."):
             try:
-                agent = GroundedNotebookAgent(api_key=api_key)
+                agent = _create_agent(api_key)
                 summary, truncated = agent.generate_summary(sources, depth=depth)
                 st.session_state.summary_data = summary
                 st.session_state.summary_truncated = truncated
+                if agent.fallback_notice:
+                    st.info(agent.fallback_notice)
             except GeminiAgentError as exc:
                 st.error(str(exc))
 
@@ -1615,9 +1737,11 @@ def render_summary_tab(
     if ask_clicked and followup_q.strip():
         with st.spinner("Checking sources for a grounded answer..."):
             try:
-                agent = GroundedNotebookAgent(api_key=api_key)
+                agent = _create_agent(api_key)
                 answer_obj, _ = agent.answer_followup(sources, followup_q)
                 st.session_state.followup_history.insert(0, (followup_q.strip(), answer_obj))
+                if agent.fallback_notice:
+                    st.info(agent.fallback_notice)
             except GeminiAgentError as exc:
                 st.error(str(exc))
 
@@ -1678,10 +1802,12 @@ def render_quiz_tab(
     if gen_quiz_clicked:
         with st.spinner("Generating strictly grounded quiz questions..."):
             try:
-                agent = GroundedNotebookAgent(api_key=api_key)
+                agent = _create_agent(api_key)
                 quiz, truncated = agent.generate_quiz(
                     sources, num_questions=num_questions, difficulty=difficulty
                 )
+                if agent.fallback_notice:
+                    st.info(agent.fallback_notice)
                 st.session_state.quiz_data = quiz
                 st.session_state.quiz_submitted = False
                 st.session_state.quiz_version += 1
@@ -1947,7 +2073,7 @@ def render_audio_tab(
             ]
             with st.spinner("Step 1/2: Writing grounded two-host podcast script..."):
                 try:
-                    agent = GroundedNotebookAgent(api_key=api_key)
+                    agent = _create_agent(api_key)
                     script, truncated = agent.generate_audio_script(
                         sources=sources,
                         length_label=length_label,
@@ -1957,6 +2083,8 @@ def render_audio_tab(
                     st.session_state.audio_script = script
                     st.session_state.audio_truncated = truncated
                     st.session_state.audio_result = None
+                    if agent.fallback_notice:
+                        st.info(agent.fallback_notice)
                 except GeminiAgentError as exc:
                     st.error(str(exc))
                     return
@@ -2063,13 +2191,15 @@ def render_audio_tab(
 
         with st.spinner("Step 1/3: Analyzing and summarizing YouTube video..."):
             try:
-                agent = GroundedNotebookAgent(api_key=api_key)
+                agent = _create_agent(api_key)
                 yt_summary, canonical_url = agent.summarize_youtube_video(
                     youtube_url=preview_canonical_url,
                     depth=yt_depth,
                 )
                 st.session_state.yt_video_url = canonical_url
                 st.session_state.yt_video_summary = yt_summary
+                if agent.fallback_notice:
+                    st.info(agent.fallback_notice)
             except GeminiAgentError as exc:
                 st.error(str(exc))
                 return
